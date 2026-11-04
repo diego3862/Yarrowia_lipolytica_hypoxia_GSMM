@@ -8,6 +8,140 @@ import warnings
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
+#----------------------------HPLC UTILS-------------------------------------------
+
+def get_df_peaks(standards_data,ACTIVE_CHANNEL,MIN_AREA_THRESHOLD):
+    """Grab the calibration retention time for each 2g/L pure standard."""
+    records = []
+
+    for fname, df in standards_data.items():
+        tbl = df.get(ACTIVE_CHANNEL)
+        if tbl is None or tbl.empty:
+            continue
+
+        # Fast vectorized filter: RT > 6.3 min (+ UV area threshold if UV)
+        mask = (tbl["R.Time"] > 6.3) & (tbl["Area"] > MIN_AREA_THRESHOLD)
+        valid = tbl[mask]
+
+        if not valid.empty:
+            best_idx = valid["Area"].idxmax()
+            records.append({
+                "Metabolite": fname.split("_")[0],
+                "R.Time (min)": float(valid.at[best_idx, "R.Time"]),
+                "Area": float(valid.at[best_idx, "Area"])
+            })
+
+    if not records:
+        return pd.DataFrame(columns=["Metabolite", "R.Time (min)"])
+
+    return pd.DataFrame(records).sort_values("R.Time (min)").reset_index(drop=True)
+
+
+def extract_calibration_df(data_dict,ACTIVE_CHANNEL):
+    """Combines all calibration runs into one vectorised table in a single pass."""
+    frames = []
+
+    for fname, df in data_dict.items():
+        tbl = df.get(ACTIVE_CHANNEL)
+        if tbl is None or tbl.empty:
+            continue
+        try:
+            conc = float(fname.split("_")[0])
+        except (IndexError, ValueError):
+            continue
+
+        # Slice target columns and attach concentration
+        sub = tbl[["R.Time", "Area"]].dropna().copy()
+        sub["Conc"] = conc
+        frames.append(sub)
+
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def plot_calib(calib_pool, df_peaks, title=""):
+    if calib_pool.empty or df_peaks.empty:
+        return None, None, pd.DataFrame(), pd.DataFrame()
+
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+
+    calib_results = []
+    all_points = []
+
+    for _, row in df_peaks.iterrows():
+        met, target_rt = row["Metabolite"], row["R.Time (min)"]
+
+        # 1. Match peaks within retention time window (± 0.15 min)
+        matches = calib_pool[
+            np.abs(calib_pool["R.Time"] - target_rt) < 0.2
+        ].copy()
+
+        if matches.empty:
+            print(f"No peaks matched for {met} at RT ~ {target_rt:.2f}")
+            continue
+
+        # Sort all replicate points by concentration
+        curve = matches.sort_values("Conc").reset_index(drop=True)
+
+        x = curve["Conc"].values
+        y = curve["Area"].values
+
+        if len(x) >= 2:
+            # 2. Linear regression
+            slope, intercept = np.polyfit(x, y, 1)
+
+            # 3. Calculate R² and fitted points
+            y_pred = slope * x + intercept
+            ss_res = np.sum((y - y_pred) ** 2)
+            ss_tot = np.sum((y - np.mean(y)) ** 2)
+            r2 = 1 - (ss_res / ss_tot) if ss_tot != 0 else 1.0
+
+            # 4. Plot points and regression line
+            (point,) = ax.plot(x, y, "o", label=f"{met} (R²={r2:.4f})")
+            ax.plot(x, y_pred, "--", color=point.get_color(), alpha=0.6)
+
+            # 5. Store Equation summary
+            calib_results.append(
+                {
+                    "Metabolite": met,
+                    "Target_RT (min)": target_rt,
+                    "Points_Count": len(x),
+                    "Slope": slope,
+                    "Intercept": intercept,
+                    "R2": r2,
+                }
+            )
+
+            # 6. Store EXACT XY Coordinates & Diagnostic Data
+            for i in range(len(x)):
+                all_points.append(
+                    {
+                        "Metabolite": met,
+                        "Conc (g/L) [X]": x[i],
+                        "Area [Y]": y[i],
+                        "Measured_RT": curve.loc[i, "R.Time"],
+                        "Target_RT": target_rt,
+                        "RT_Diff (min)": round(
+                            curve.loc[i, "R.Time"] - target_rt, 3
+                        ),
+                        "Fitted_Area": y_pred[i],
+                        "Residual": y[i] - y_pred[i],
+                    }
+                )
+
+    ax.set_xlabel("Concentration (g/L)")
+    ax.set_ylabel("Peak Area")
+    ax.set_title(title)
+    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
+    ax.grid(True, linestyle="--", alpha=0.5)
+
+    df_equations = pd.DataFrame(calib_results)
+    df_points = pd.DataFrame(all_points)
+
+    return fig, ax, df_equations, df_points
+
+
+#----------------------------MATLAB YAML LOADER-------------------------------------------
+
 
 #Define custom loader to handle MATLAB's empty !!omap scalars
 class MatlabYamlSafeLoader(yaml.SafeLoader):
