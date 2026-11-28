@@ -1,14 +1,81 @@
 import pandas as pd
 import numpy as np
 import yaml
+import io
+
 from yaml.nodes import ScalarNode, SequenceNode, MappingNode
 import cobra
 from cobra.flux_analysis import pfba
 import warnings
+from pathlib import Path
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
 #----------------------------HPLC UTILS-------------------------------------------
+#Data loading and organisation
+def open_file(file):
+
+    # 1. Your list of sections to extract
+    sections_to_get = [
+        "Peak Table(Detector A)",
+        "Peak Table(PDA-Ch1)",
+        "LC Chromatogram(Detector A-Ch1)",
+        "PDA Multi Chromatogram(Ch1)"
+    ]
+
+    # 2. Read file and split by sections
+    with open(file, "r", encoding="utf-8", errors="ignore") as f:
+        raw_sections = f.read().split("\n[") #split into separate chunks every time a line break followed by open bracket
+
+    dataframes = {}
+
+    # 3. Parse only the requested sections
+    for sec in raw_sections:
+        lines = sec.strip().split("\n")
+        title = lines[0].replace("[", "").replace("]", "").strip()
+
+        if title in sections_to_get:
+            # Find where table header starts (contains tab-separated column names)
+            # For chromatograms it's 'R.Time (min)', for peak tables it's 'Peak#' or 'ID#'
+            header_idx = next(
+                i
+                for i, line in enumerate(lines)
+                if any(k in line for k in ["R.Time (min)", "Peak#", "ID#"])
+            )
+
+            # Read directly into a dataframe
+            table_str = "\n".join(lines[header_idx:])
+            df_sec = pd.read_csv(io.StringIO(table_str), sep="\t")
+
+            dataframes[title] = df_sec
+
+    # 4. Concatenate along columns with a 2-level MultiIndex (Page Title, Column Name)
+    final_df = pd.concat(dataframes, axis=1)
+    return final_df
+
+
+
+def combine_results(folder_path, metabolites, calibration=False):
+    dataset={}
+    for file in folder_path.glob("*.txt"): #searches folder and grabs files that match a pattern.
+        filename=file.name
+        #print(f"Processing {filename}")
+        skip=False
+        for metabolite in metabolites:
+            if metabolite.lower() in filename.lower():
+                if calibration==False:
+                    skip=True
+                    continue
+                dataset[metabolite]=open_file(file)
+                print(f"matched {filename} -> {metabolite}")
+        if calibration==False and skip == False:
+            shortname="_".join(filename.split("_")[1:3])
+            dataset[shortname]=open_file(file)
+            print(f"matched {filename} -> {shortname}")
+    return dataset
+
+
+#Calibration:
 
 def get_df_peaks(standards_data,ACTIVE_CHANNEL,MIN_AREA_THRESHOLD):
     """Grab the calibration retention time for each 2g/L pure standard."""
@@ -58,86 +125,22 @@ def extract_calibration_df(data_dict,ACTIVE_CHANNEL):
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def plot_calib(calib_pool, df_peaks, title=""):
-    if calib_pool.empty or df_peaks.empty:
-        return None, None, pd.DataFrame(), pd.DataFrame()
+#Conversion of sample area to conc.
 
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+def RID_to_concentration(metabolite,area, CHANNEL="RID"):
+    """Convert RID peak area to concentration using calibration equations."""
+    calib_file = f"data/calibration_equations_{CHANNEL}.csv"
 
-    calib_results = []
-    all_points = []
+    df_calib = pd.read_csv(calib_file)
 
-    for _, row in df_peaks.iterrows():
-        met, target_rt = row["Metabolite"], row["R.Time (min)"]
+    # Find the metabolite's calibration parameters
+    row = df_calib[df_calib["Metabolite"] == metabolite]
 
-        # 1. Match peaks within retention time window (± 0.15 min)
-        matches = calib_pool[
-            np.abs(calib_pool["R.Time"] - target_rt) < 0.2
-        ].copy()
+    slope = row["Slope"].values[0]
+    intercept = row["Intercept"].values[0]
+    return (area - intercept) / slope if slope != 0 else np.nan
 
-        if matches.empty:
-            print(f"No peaks matched for {met} at RT ~ {target_rt:.2f}")
-            continue
 
-        # Sort all replicate points by concentration
-        curve = matches.sort_values("Conc").reset_index(drop=True)
-
-        x = curve["Conc"].values
-        y = curve["Area"].values
-
-        if len(x) >= 2:
-            # 2. Linear regression
-            slope, intercept = np.polyfit(x, y, 1)
-
-            # 3. Calculate R² and fitted points
-            y_pred = slope * x + intercept
-            ss_res = np.sum((y - y_pred) ** 2)
-            ss_tot = np.sum((y - np.mean(y)) ** 2)
-            r2 = 1 - (ss_res / ss_tot) if ss_tot != 0 else 1.0
-
-            # 4. Plot points and regression line
-            (point,) = ax.plot(x, y, "o", label=f"{met} (R²={r2:.4f})")
-            ax.plot(x, y_pred, "--", color=point.get_color(), alpha=0.6)
-
-            # 5. Store Equation summary
-            calib_results.append(
-                {
-                    "Metabolite": met,
-                    "Target_RT (min)": target_rt,
-                    "Points_Count": len(x),
-                    "Slope": slope,
-                    "Intercept": intercept,
-                    "R2": r2,
-                }
-            )
-
-            # 6. Store EXACT XY Coordinates & Diagnostic Data
-            for i in range(len(x)):
-                all_points.append(
-                    {
-                        "Metabolite": met,
-                        "Conc (g/L) [X]": x[i],
-                        "Area [Y]": y[i],
-                        "Measured_RT": curve.loc[i, "R.Time"],
-                        "Target_RT": target_rt,
-                        "RT_Diff (min)": round(
-                            curve.loc[i, "R.Time"] - target_rt, 3
-                        ),
-                        "Fitted_Area": y_pred[i],
-                        "Residual": y[i] - y_pred[i],
-                    }
-                )
-
-    ax.set_xlabel("Concentration (g/L)")
-    ax.set_ylabel("Peak Area")
-    ax.set_title(title)
-    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
-    ax.grid(True, linestyle="--", alpha=0.5)
-
-    df_equations = pd.DataFrame(calib_results)
-    df_points = pd.DataFrame(all_points)
-
-    return fig, ax, df_equations, df_points
 
 
 #----------------------------MATLAB YAML LOADER-------------------------------------------
