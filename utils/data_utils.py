@@ -221,280 +221,131 @@ def analyze_boundary_reactions(model, show_pseudometabolites=False):
     df = pd.DataFrame(records)
     return df
 
-#proteome allocation analysis for GECKO models
-def get_proteome_allocation(model, target_rxn="1687"):
+def run_fseof(model, prod_target_rxn, bio_rxn="xBIOMASS", n_steps=16, filter_complex_rxns=True):
     m = model.copy()
-    m.objective = target_rxn
-    sol = m.optimize()
-    cap = abs(m.reactions.get_by_id("prot_pool_exchange").lower_bound)
-
-    records = []
-    for rxn in m.reactions:
-        # 1. Skip the pool delivery/exchange helper reactions
-        if rxn.id.startswith("usage_prot_") or rxn.id == "prot_pool_exchange":
-            continue
-            
-        for met, coeff in rxn.metabolites.items():
-            # 2. Only match specific enzymes, NOT the global prot_pool metabolite
-            if met.id.startswith("prot_") and met.id != "prot_pool" and coeff < 0:
-                mass = abs(sol.fluxes.get(rxn.id, 0.0) * coeff)
-                if mass > 1e-6:
-                    sub = rxn.subsystem
-                    sub_str = ", ".join(sub) if isinstance(sub, list) else (sub or "Other")
-                    records.append({"subsystem": sub_str, "mass_mg": mass})
-
-    df = pd.DataFrame(records).groupby("subsystem", as_index=False)["mass_mg"].sum()
-    df["%_pool"] = (df["mass_mg"] / cap) * 100
-    return df.sort_values(by="mass_mg", ascending=False).reset_index(drop=True)
-
-#FSEOF implementation based on De Biaggi et al. (2026) workflow, with fixes for MATLAB quirks and solver differences.
-def run_fseof_debiaggi(
-    model, 
-    prod_target_rxn, 
-    bio_rxn="xBIOMASS", 
-    n_steps=16,
-    filter_complex_rxns=True,       # Driver passes true for every call
-    use_gurobi_if_available=True
-):
-    """
-    Exact replication of De Biaggi et al. (2026) FSEOFalt workflow.
-    """
-  
-    m = model.copy()
-
-    # unfortunately dont have access to the original solver configuration, so we will just use the default solver.
-    print(f"Using solver: {m.solver.interface.__name__}")
-    m.reactions.get_by_id(prod_target_rxn).lower_bound = 0
-    m.reactions.get_by_id(prod_target_rxn).upper_bound = 1000.0
-
-    # --- FIX 4: Gene-rule filtering (String-only check, matching MATLAB withGR) ---
-    # MATLAB: withGR = ~cellfun(@isempty, model.grRules); stdIdx = contains(model.grRules,'standard'); withGR(stdIdx)=0;
-    valid_rxn_ids = []
-    for r in m.reactions:
-        rule = r.gene_reaction_rule
-        if rule and rule.strip() and ("standard" not in rule.lower()):
-            valid_rxn_ids.append(r.id)
-
-    # Initial target production at max biomass using standard FBA
-    # MATLAB: model = setParam(model, 'obj', params.bioRxn, 1); sol = solveLP(model);
-    m.objective = bio_rxn
+    m.reactions.get_by_id(prod_target_rxn).bounds = (0.0, 1000.0)
     m.reactions.get_by_id(bio_rxn).lower_bound = 0.0
-    sol_ini = m.optimize()
-    ini_target = sol_ini.fluxes[prod_target_rxn]
 
-    # Theoretical maximum target yield using pFBA
-    # MATLAB: model = setParam(model,'obj',prodTargetRxn,1); sol = solveLP(model,1);
+    valid_rxn_ids = [
+        r.id for r in m.reactions
+        if not r.id.startswith(("usage_prot_", "draw_prot_", "prot_pool", "arm_"))
+        and r.gene_reaction_rule.strip()
+        and "standard" not in r.gene_reaction_rule.lower()
+    ]
+
+    # Baseline (pFBA at max biomass) & 90% max theoretical target
+    m.objective = bio_rxn
+    try:
+        ini_target = pfba(m).fluxes[prod_target_rxn]
+    except Exception:
+        ini_target = m.optimize().fluxes[prod_target_rxn]
+
     m.objective = prod_target_rxn
     try:
-        sol_max = pfba(m)
+        max_target = pfba(m).fluxes[prod_target_rxn] * 0.9
     except Exception:
-        sol_max = m.optimize()
-    max_target = sol_max.fluxes[prod_target_rxn] * 0.9  # 90% threshold
+        max_target = m.optimize().fluxes[prod_target_rxn] * 0.9
 
-    print(f"Scanning target '{prod_target_rxn}' from {ini_target:.6e} to {max_target:.6e} ({n_steps} steps)")
+    if max_target - ini_target <= 1e-6:
+        print(f"[{m.id}] No feasible scan range for {prod_target_rxn} ({ini_target:.4f} -> {max_target:.4f}).")
+        return pd.DataFrame()
 
-    # Define alpha grid and flux matrix
     alpha = np.linspace(ini_target, max_target, num=n_steps)
-    v_matrix = np.zeros((len(m.reactions), n_steps))
-
-    # Iterative FSEOF Scan
-    for i, val in enumerate(alpha):
+    cols, used_alpha = [], []
+    for val in alpha:
         with m:
-            # MATLAB: model = setParam(model, 'eq', prodTargetRxnIdx, alpha(i));
-            m.reactions.get_by_id(prod_target_rxn).bounds = (val, val)
-            
-            # MATLAB: model.lb(bioRxnIdx) = 0; model = setParam(model, 'obj', params.bioRxn, 1);
-            m.reactions.get_by_id(bio_rxn).lower_bound = 0.0
+            m.reactions.get_by_id(prod_target_rxn).bounds = (float(val), float(val))
             m.objective = bio_rxn
-            
-            # MATLAB: sol = solveLP(model, 1);
             try:
-                sol_step = pfba(m)
-                v_matrix[:, i] = [sol_step.fluxes[r.id] for r in m.reactions]
+                cols.append(pfba(m).fluxes.reindex(valid_rxn_ids).values)
+                used_alpha.append(val)
             except Exception:
-                v_matrix[:, i] = 0.0
+                continue
 
-    all_rxn_ids = [r.id for r in m.reactions]
-    df_v = pd.DataFrame(v_matrix, index=all_rxn_ids).loc[valid_rxn_ids]
+    if len(cols) < 3:
+        print(f"[{m.id}] Fewer than 3 feasible steps for {prod_target_rxn}.")
+        return pd.DataFrame()
 
-    # Filter out always-zero reactions across all steps
-    # MATLAB: zero_flux = ~all(abs(v_matrix(:,1:nSteps))==0,2);
+    df_v = pd.DataFrame(np.column_stack(cols), index=valid_rxn_ids)
     df_v = df_v.loc[(np.abs(df_v.values) > 1e-9).any(axis=1)]
 
-    # --- FIX 2: filterComplexRxns (Applied BEFORE slope calculation & quantile) ---
-    # MATLAB driver explicitly passed: filterComplexRxns = true
-    # MATLAB: complex_rxns = contains(model.grRules(...), 'and'); target_rxns = target_rxns(~complex_rxns);
     if filter_complex_rxns:
-        non_complex_ids = []
-        for r_id in df_v.index:
-            rule = m.reactions.get_by_id(r_id).gene_reaction_rule.lower()
-            # Match MATLAB's contains(..., 'and')
-            if ' and ' not in rule and not rule.startswith('and ') and not rule.endswith(' and'):
-                non_complex_ids.append(r_id)
-        
-        n_dropped = len(df_v) - len(non_complex_ids)
-        df_v = df_v.loc[non_complex_ids]
-        print(f"Filtered out {n_dropped} complex reactions containing 'and' (filterComplexRxns=True).")
+        keep = [
+            rid for rid in df_v.index
+            if not any(tok in m.reactions.get_by_id(rid).gene_reaction_rule.lower()
+                       for tok in (" and ", "and ", " and"))
+        ]
+        df_v = df_v.loc[keep]
 
-    # Slope denominator quirk from MATLAB: abs(maxTarget - maxTarget/nSteps - 1)
-    matlab_denominator = abs(max_target - (max_target / n_steps) - 1.0)
+    span = used_alpha[-1] - used_alpha[0]
+    is_gurobi = "gurobi" in m.solver.interface.__name__.lower()
+    tol_step = 1e-12 if is_gurobi else 1e-9
 
     targets = []
     for rxn_id in df_v.index:
-        raw_fluxes = df_v.loc[rxn_id].values
-        abs_fluxes = np.abs(raw_fluxes)
-
-        # Monotonicity checks
-        # If using Gurobi, clean machine epsilon rounding is used; 
-        # if using GLPK, allow for solver plateaus
-        diffs = np.diff(abs_fluxes)
-        
-        if m.solver.interface.__name__ == 'optlang.gurobi_interface':
-            is_ascend = np.all(diffs > 1e-12)
-            is_descend = np.all(diffs < -1e-12)
-        else:
-            # GLPK fallback: allow flat steps from degeneracy, require net movement
-            is_ascend = np.all(diffs >= -1e-9) and (abs_fluxes[-1] - abs_fluxes[0] > 1e-6)
-            is_descend = np.all(diffs <= 1e-9) and (abs_fluxes[0] - abs_fluxes[-1] > 1e-6)
-
-        if is_ascend or is_descend:
-            # MATLAB: abs(v_matrix(i, nSteps-1) - v_matrix(i, 1)) / denominator
-            slope = abs(abs_fluxes[-2] - abs_fluxes[0]) / matlab_denominator
-            
-            if is_ascend:
-                action_type = "OE"
-            else:
-                action_type = "KO" if abs(raw_fluxes[-1]) < 1e-9 else "KD"
-
+        raw = df_v.loc[rxn_id].values
+        abs_f = np.abs(raw)
+        diffs = np.diff(abs_f)
+        asc  = np.all(diffs >= -tol_step) and (abs_f[-1] - abs_f[0] > 1e-6)
+        desc = np.all(diffs <=  tol_step) and (abs_f[0] - abs_f[-1] > 1e-6)
+        if asc or desc:
+            action = "OE" if asc else ("KO" if abs_f[-1] < 1e-9 else "KD")
+            r_obj = m.reactions.get_by_id(rxn_id)
             targets.append({
-                'rxn_id': rxn_id,
-                'name': m.reactions.get_by_id(rxn_id).name,
-                'slope': slope,
-                'action': action_type,
-                'grRule': m.reactions.get_by_id(rxn_id).gene_reaction_rule
+                "rxn_id": rxn_id, "name": r_obj.name,
+                "slope": abs(abs_f[-1] - abs_f[0]) / span,
+                "action": action, "grRule": r_obj.gene_reaction_rule,
             })
-
-    df_targets = pd.DataFrame(targets)
-    if df_targets.empty:
-        print("No monotonic targets found.")
+    if not targets:
         return pd.DataFrame()
-
-    # Sort descending by slope
-    df_targets = df_targets.sort_values(by='slope', ascending=False).reset_index(drop=True)
-    n_before_q75 = len(df_targets)
-
-    # --- FIX 6: Quantile Calculation Matching MATLAB ---
-    # MATLAB quantile() uses midpoint/type-5 interpolation by default, 
-    # whereas pandas defaults to 'linear'. 'midpoint' is closer.
-    q75 = df_targets['slope'].quantile(0.75, interpolation='midpoint')
+    df_t = pd.DataFrame(targets).sort_values("slope", ascending=False).reset_index(drop=True)
     
-    # MATLAB: non_zero_slope = slope_rxns > quantile(slope_rxns, 0.75);
-    df_filtered = df_targets[df_targets['slope'] > q75].copy()
-
-    # Remove any stray usage_prot_ reactions
-    # MATLAB: toKeep = ~startsWith(target_rxns, 'usage_prot_');
-    df_filtered = df_filtered[~df_filtered['rxn_id'].str.startswith('usage_prot_')].reset_index(drop=True)
-
-    print(f"Identified {n_before_q75} monotonic reactions (before 75% cutoff).")
-    print(f"Calculated 75th percentile cutoff: {q75:.6f}")
-    print(f"Retained {len(df_filtered)} reactions after combined 75th percentile filter.")
-    print(f"   -> OE Reactions : {len(df_filtered[df_filtered['action']=='OE'])}")
-    print(f"   -> KD/KO Reactions: {len(df_filtered[df_filtered['action'].isin(['KD','KO'])])}")
-
-    return df_filtered
+    q75 = df_t["slope"].quantile(0.75, interpolation="midpoint")
+    return df_t[df_t["slope"] > q75].reset_index(drop=True)
 
 
-#FCC calculation for GECKO models, based on the authors' MATLAB FCC.m script.
-def calculate_fcc_kcat(model, target_rxn, Qa=1.001, top_n=10):
-    """
-    Direct Python translation of the authors' MATLAB FCC.m script.
-    Perturbs kcat by Qa (+0.1%) for each enzyme-associated reaction and 
-    computes normalized Flux Control Coefficients (FCCs).
-    
-    Parameters:
-    - model (cobra.Model): A GECKO _pooled.yml model (e.g. ecOBEe_pooled.yml)
-    - target_rxn (str): Objective reaction ID (e.g. 'EXC_OUT_m1640')
-    - Qa (float): Perturbation factor (default 1.001 = +0.1%)
-    - top_n (int): Number of top FCCs to return and plot
-    
-    Returns:
-    - df_fcc (pd.DataFrame): Sorted table with FCCs, reactions, and enzymes
-    """
+def calculate_fcc_kcat(model, target_rxn, Qa=None, relax_substrate=False):
     m = model.copy()
+    if Qa is None:
+        Qa = 1.001 if "gurobi" in m.solver.interface.__name__.lower() else 1.01
+
     m.reactions.get_by_id(target_rxn).bounds = (0.0, 1000.0)
-    # 1. Set target as objective & calculate reference target flux
-    # (Matches MATLAB: ecModel = setParam(ecModel, 'obj', modelFCC.obj{i}, 1); sol = solveLP(ecModel);)
+    if relax_substrate:
+        m.reactions.get_by_id("1808").lower_bound = -1000.0  # free glycerol so enzyme bounds limit flux
+        m.reactions.get_by_id("1672").bounds = (0.0, 1000.0)
+
     m.objective = target_rxn
     sol_ref = m.optimize()
     target_ref = sol_ref.objective_value
-    
-    if target_ref is None or target_ref <= 1e-9:
-        raise ValueError(f"Baseline flux for {target_rxn} is 0 or infeasible. Check model constraints.")
+    if sol_ref.status != "optimal" or target_ref <= 1e-9:
+        raise ValueError(f"[{m.id}] Infeasible or zero baseline flux for {target_rxn}.")
 
-    print(f"[{m.id if m.id else 'Model'}] Target: {target_rxn} | Baseline Flux: {target_ref:.6e} mmol/gDW/h")
+    pool_rxn = m.reactions.get_by_id("prot_pool_exchange")
+    pool_used = -sol_ref.fluxes["prot_pool_exchange"]
+    pool_cap  = -pool_rxn.lower_bound
+    print(f"[{m.id}] {target_rxn} | ref={target_ref:.4f} | pool={pool_used:.2f}/{pool_cap:.2f} mg/gDCW")
 
-    # 2. Identify all enzyme-catalyzed reactions and their protein metabolites
-    # In GECKO ecModels, enzyme-catalyzed reactions consume 'prot_' pseudo-metabolites
-    kcat_targets = []
-    for rxn in m.reactions:
-        if not rxn.id.startswith("usage_prot_") and rxn.id != "prot_pool_exchange":
-            for met, coeff in rxn.metabolites.items():
-                if met.id.startswith("prot_") and coeff < 0:
-                    enz_id = met.id.replace("prot_", "")
-                    kcat_targets.append({
-                        'rxn_id': rxn.id,
-                        'rxn_name': rxn.name,
-                        'met': met,
-                        'enz_id': enz_id,
-                        'orig_coeff': coeff
-                    })
+    kcat_targets = [
+        {"rxn_id": r.id, "rxn_name": r.name, "met": mt,
+         "enz_id": mt.id.replace("prot_", ""), "orig_coeff": coeff}
+        for r in m.reactions
+        if not r.id.startswith(("usage_prot_", "draw_prot_", "prot_pool", "arm_"))
+        for mt, coeff in r.metabolites.items()
+        if mt.id.startswith("prot_") and coeff < 0
+    ]
 
-    print(f"Identified {len(kcat_targets)} enzyme-associated reaction steps. Calculating FCCs...")
-
-    # 3. Iteratively perturb kcat and calculate FCC
-    # (Matches MATLAB loop lines 56-70)
     raw_fccs = []
-    
-    for item in tqdm(kcat_targets, desc="Calculating FCCs"):
-        rxn = m.reactions.get_by_id(item['rxn_id'])
-        prot_met = item['met']
-        orig_coeff = item['orig_coeff']
-        
-        # In GECKO, coeff = -MW/kcat.
-        # Multiplying kcat by Qa is mathematically identical to dividing coeff by Qa:
-        new_coeff = orig_coeff / Qa
-        delta_coeff = new_coeff - orig_coeff
-        
-        # Apply perturbation
-        rxn.add_metabolites({prot_met: delta_coeff})
-        
-        # Solve perturbed model (Matches MATLAB: sol = solveLP(ecModel, 1);)
-        sol_pert = m.optimize()
-        target_fcc = sol_pert.objective_value if sol_pert.status == "optimal" else target_ref
-        
-        # Calculate FCC: (targetFCC - targetRef) / (targetRef * (Qa - 1))
-        # (Matches MATLAB line 65)
-        fcc_val = (target_fcc - target_ref) / (target_ref * (Qa - 1.0))
-        raw_fccs.append(max(0.0, fcc_val))  # Ignore negative numerical noise
-        
-        # Restore original coefficient
-        rxn.add_metabolites({prot_met: -delta_coeff})
+    for item in tqdm(kcat_targets, desc=f"FCC {m.id}"):
+        rxn, mt, orig = m.reactions.get_by_id(item["rxn_id"]), item["met"], item["orig_coeff"]
+        rxn.add_metabolites({mt: orig / Qa}, combine=False)
+        t_pert = m.slim_optimize()
+        rxn.add_metabolites({mt: orig}, combine=False)
+        fcc = (t_pert - target_ref) / (target_ref * (Qa - 1.0)) if np.isfinite(t_pert) else 0.0
+        raw_fccs.append(max(0.0, fcc))
 
-    # 4. Build output DataFrame & Normalize
-    # (Matches MATLAB line 76: result.FCCs = FCCs/sum(FCCs);)
-    df_fcc = pd.DataFrame(kcat_targets)
-    df_fcc['raw_FCC'] = raw_fccs
-    
-    total_fcc = df_fcc['raw_FCC'].sum()
-    if total_fcc > 1e-12:
-        df_fcc['FCC'] = df_fcc['raw_FCC'] / total_fcc
-    else:
-        df_fcc['FCC'] = 0.0
+    df_fcc = pd.DataFrame(kcat_targets).drop(columns=["met", "orig_coeff"])
+    df_fcc["raw_FCC"] = raw_fccs
+    tot = df_fcc["raw_FCC"].sum()
+    df_fcc["FCC"] = df_fcc["raw_FCC"] / tot if tot > 1e-12 else 0.0
+    return df_fcc.sort_values("FCC", ascending=False).reset_index(drop=True)
 
-    # 5. Sort descending
-    df_fcc = df_fcc.sort_values(by='FCC', ascending=False).reset_index(drop=True)
-    
-    # Drop internal metabolite object for clean display
-    df_fcc = df_fcc.drop(columns=['met', 'orig_coeff'])
-    
-    return df_fcc

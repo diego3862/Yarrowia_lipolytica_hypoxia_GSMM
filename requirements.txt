@@ -6,3 +6,4 @@ cobra
 cvxpy
 matplotlib
 tqdm
+openpyxl
