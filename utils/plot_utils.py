@@ -2,6 +2,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+
+#----------------------------HPLC UTILS-------------------------------------------
+
 #Plotting raw chromatograms:
 
 def plot_chrom_single(plot_df, title=""):

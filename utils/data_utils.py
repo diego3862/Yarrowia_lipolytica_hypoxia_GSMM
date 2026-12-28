@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 import yaml
 import io
-
+import os
 from yaml.nodes import ScalarNode, SequenceNode, MappingNode
 import cobra
 from cobra.flux_analysis import pfba
@@ -168,58 +168,94 @@ def custom_omap_constructor(loader, node):
 MatlabYamlSafeLoader.add_constructor('tag:yaml.org,2002:omap', custom_omap_constructor)
 MatlabYamlSafeLoader.add_constructor('!omap', custom_omap_constructor)
 
+#----------------------------MODEL INSPECTION & EDITING-------------------------------------------
 
-#Categorise boundary reactions into imports and exports, accounting for stoichiometry and pseudo-metabolites
-def analyze_boundary_reactions(model, show_pseudometabolites=False):
-    """
-    Robustly identifies and categorizes all boundary/exchange reactions into
-    Imports (uptakes) and Exports (effluxes).
-    """
-    records = []
-    
-    for rxn in model.boundary:
-        # Boundary reactions have exactly 1 metabolite
-        met = list(rxn.metabolites.keys())[0]
-        coeff = rxn.metabolites[met]
-        
-        # Check if it's an enzyme/protein pseudo-reaction (GECKO specific)
-        is_pseudo = any(term in rxn.id.lower() or term in met.id.lower() 
-                        for term in ["prot_", "pool", "draw_prot"])
-        
-        if not show_pseudometabolites and is_pseudo:
-            continue
-            
-        # Determine actual import/export capacity accounting for stoichiometry
-        # Standard convention: met[e] <=>  (coeff == -1)
-        if coeff < 0:
-            can_import = rxn.lower_bound < 0
-            can_export = rxn.upper_bound > 0
-            max_import = -rxn.lower_bound if can_import else 0.0
-            max_export = rxn.upper_bound if can_export else 0.0
-        # Inverted convention: <=> met[e] (coeff == +1)
-        else:
-            can_import = rxn.upper_bound > 0
-            can_export = rxn.lower_bound < 0
-            max_import = rxn.upper_bound if can_import else 0.0
-            max_export = -rxn.lower_bound if can_export else 0.0
-            
-        records.append({
-            "Reaction_ID": rxn.id,
-            "Reaction_Name": rxn.name,
-            "Metabolite_ID": met.id,
-            "Metabolite_Name": met.name,
-            "Compartment": met.compartment,
-            "Lower_Bound": rxn.lower_bound,
-            "Upper_Bound": rxn.upper_bound,
-            "Allows_Import": can_import,
-            "Max_Import_Rate": max_import,
-            "Allows_Export": can_export,
-            "Max_Export_Rate": max_export,
-            "Is_Pseudo": is_pseudo
-        })
-        
-    df = pd.DataFrame(records)
+
+def inspect_data(file_path):
+    df = pd.read_csv(file_path, sep="\t")
+    print(f"{file_path.name}: {df.shape[0]} rows, {df.shape[1]} columns")
+    print(f"columns: {list(df.columns)}")
+    display(df.head(10))
     return df
+
+def inspect_differences(model_list):
+    for phase in ["exp", "nlim"]:
+        m_pool, m_prot = model_list[f"{phase}_pool"], models[f"{phase}_prot"]
+        print(f"\n{phase.upper()} BOUND DIFFERENCES (excluding usage_prot_*)")
+        for r in m_prot.reactions:
+            if r.id.startswith("usage_prot_"):
+                continue
+            b_pool = m_pool.reactions.get_by_id(r.id).bounds
+            if b_pool != r.bounds:
+                print(f"{r.id:20s} | {r.name[:35]:35s} | pool: {b_pool} -> prot: {r.bounds}")
+
+def apply_export_bounds(m, obs_exports, open_inorganic_exchanges, tol=0.0):
+    allowed = open_inorganic_exchanges | set(obs_exports.keys())
+
+    # Close all other unmeasured organic exports
+    for rxn in m.exchanges:
+        if rxn.id not in allowed and rxn.upper_bound > 0:
+            rxn.upper_bound = 0.0
+
+    # Bound the specified exports
+    for rid, val in obs_exports.items():
+        if rid not in m.reactions:
+            print(f"Reaction {rid} not found in model, skipping constraint...")
+            continue
+        if val == 0.0:
+            m.reactions.get_by_id(rid).bounds = (0.0, 0.0)
+        else:
+            lb, ub = val * (1.0 - tol), val * (1.0 + tol)
+            m.reactions.get_by_id(rid).bounds = (float(min(lb, ub)), float(max(lb, ub)))
+
+
+def patch_polyol_and_akg(m):
+    pi_c = [x for x in m.reactions.get_by_id("xMAINTENANCE").products if x.id not in {"m143", "m10"}][0]
+    get = m.metabolites.get_by_id
+
+    # 1. F6P + H2O -> D-fructose + Pi (feeds D-mannitol)
+    r1 = cobra.Reaction("F6PP_c", lower_bound=0.0, upper_bound=1000.0)
+    r1.add_metabolites({get("m166"): -1.0, get("m32"): -1.0, get("m458"): 1.0, pi_c: 1.0})
+
+    # 2. Xu5P + H2O -> D-xylulose + Pi (feeds D-arabinitol)
+    r2 = cobra.Reaction("XU5PP_c", lower_bound=0.0, upper_bound=1000.0)
+    r2.add_metabolites({get("m938"): -1.0, get("m32"): -1.0, get("m1015"): 1.0, pi_c: 1.0})
+
+    # 3. D-arabinitol transport & export
+    darab_e = cobra.Metabolite("m1823_e", name="D-arabinitol", compartment="e")
+    r3 = cobra.Reaction("DARABt", lower_bound=0.0, upper_bound=1000.0)
+    r3.add_metabolites({get("m1823"): -1.0, darab_e: 1.0})
+    r4 = cobra.Reaction("EXC_OUT_Darabinitol", lower_bound=0.0, upper_bound=1000.0)
+    r4.add_metabolites({darab_e: -1.0})
+
+    m.add_reactions([r1, r2, r3, r4])
+    m.reactions.get_by_id("1586").bounds = (0.0, 1000.0)  # open 2-oxoglutarate
+    return m
+
+
+#----------------------------MODEL PROTEOME ANALYSES-------------------------------------------
+
+def solve_minenzyme(phase, models, obs_exports, open_inorganic_exchanges):
+    """Minimum total enzyme usage (pFBA) at >=99.9% max growth, independent of sigma & f."""
+    m = models[f"{phase}_pool"].copy()
+    apply_export_bounds(m, obs_exports[phase], open_inorganic_exchanges, tol=0.0)
+    m.reactions.get_by_id("1672").bounds = (0.0, 1000.0)
+    cap = -m.reactions.get_by_id("prot_pool_exchange").lower_bound
+    with m:
+        m.objective = "xBIOMASS"
+        m.reactions.get_by_id("xBIOMASS").lower_bound = 0.999 * m.slim_optimize()
+        m.objective, m.objective_direction = "prot_pool_exchange", "max"
+        sol = pfba(m)
+        e_min = -sol.fluxes["prot_pool_exchange"]
+    usage = pd.Series({
+        r.id.replace("usage_prot_", ""): abs(sol.fluxes[r.id])
+        for r in m.reactions if r.id.startswith("usage_prot_")
+    })
+    return usage, e_min, cap, m, sol
+
+
+#----------------------------MODEL FLUX ANALYSES-------------------------------------------
+
 
 def run_fseof(model, prod_target_rxn, bio_rxn="xBIOMASS", n_steps=16, filter_complex_rxns=True):
     m = model.copy()
